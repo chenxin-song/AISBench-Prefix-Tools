@@ -20,6 +20,7 @@ TRANSLATIONS = {
         "AISBench参数配置": "AISBench parameter configuration",
         "测试用例准备": "Test case preparation",
         "执行测试": "Run Tests",
+        "多机对比测试": "Multi-machine comparison",
         "1. SSH连接": "1. SSH Connection",
         "2. AISBench容器部署": "2. AISBench container deployment",
         "3. AISBench参数配置": "3. AISBench parameter configuration",

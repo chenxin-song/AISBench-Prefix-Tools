@@ -3152,6 +3152,11 @@ class WizardApp:
                  command=self._execute_tests)
         self.exec_test_btn.pack(side=tk.LEFT, padx=8)
 
+        LocalizedButton(btn_frame, text="多机对比测试", bg=COLOR_BORDER,
+                        fg=COLOR_TEXT, font=("Segoe UI", 9), relief=tk.FLAT,
+                        padx=12, pady=4, command=self._open_multi_machine).pack(
+                            side=tk.LEFT, padx=4)
+
         self.stop_test_btn = LocalizedButton(btn_frame, text="终止测试", bg=COLOR_ERROR,
                  fg="white", font=("Segoe UI", 9), relief=tk.FLAT, padx=12, pady=4,
                  command=self._request_stop_tests, state=tk.DISABLED)
@@ -3334,6 +3339,10 @@ class WizardApp:
     def _open_result_compare(self):
         """打开结果对比分析: 选择两个测试结果目录, 按输入规模匹配并对比指标"""
         ResultCompareDialog(self.root)
+
+    def _open_multi_machine(self):
+        from multi_machine_dialog import MultiMachineDialog
+        MultiMachineDialog(self)
 
     def _sync_request_rate(self):
         """将界面上最新的请求发送速率同步到designer
