@@ -342,6 +342,7 @@ class WizardApp:
         self.remote_tar_path = ""
         self.remote_images = []
         self.deployed = False
+        self._container_selection_mode = None
         # 当前已连接的执行机标识(host, port, user); 切换执行机时用于丢弃旧缓存
         self._connected_identity = None
         self.image_source_var = tk.StringVar(value="existing")
@@ -1019,9 +1020,16 @@ class WizardApp:
         self.docker = None
         self.config_mgr = None
         self.deployed = False
+        self._container_selection_mode = None
         self.remote_images = []
         self.remote_tar_path = ""
         self.config_data = {}
+
+        if hasattr(self, "history_container_var"):
+            self.history_container_var.set("")
+            self.history_containers = []
+            self.history_container_combo.config(values=[])
+            self.history_status_lbl.config(text="")
 
         if hasattr(self, "remote_image_var"):
             self.remote_image_var.set("")
@@ -1074,7 +1082,41 @@ class WizardApp:
         self._build_step_header(frame, "步骤 2: AISBench容器部署",
                                 "选择AISBench镜像来源(支持关键词筛选), 填写模型路径后一键部署容器")
 
+        mode_frame = tk.Frame(frame, bg=COLOR_BG)
+        self.container_mode_frame = mode_frame
+        mode_frame.pack(fill=tk.X, pady=(6, 0))
+        self.container_mode_var = tk.StringVar(value="new")
+        LocalizedRadiobutton(mode_frame, text="新建容器", variable=self.container_mode_var,
+                             value="new", bg=COLOR_BG, command=self._on_container_mode_change
+                             ).pack(side=tk.LEFT)
+        LocalizedRadiobutton(mode_frame, text="使用历史容器", variable=self.container_mode_var,
+                             value="reuse", bg=COLOR_BG, command=self._on_container_mode_change
+                             ).pack(side=tk.LEFT, padx=(16, 0))
+
+        self.history_frame = tk.Frame(frame, bg=COLOR_CARD, relief=tk.SOLID, bd=1)
+        self.history_frame.pack(fill=tk.X, pady=8)
+        LocalizedLabel(self.history_frame, text="当前执行机上的历史容器:",
+                       bg=COLOR_CARD, fg=COLOR_TEXT).pack(anchor=tk.W, padx=16, pady=(10, 4))
+        history_row = tk.Frame(self.history_frame, bg=COLOR_CARD)
+        history_row.pack(fill=tk.X, padx=16)
+        self.history_container_var = tk.StringVar()
+        self.history_container_combo = ttk.Combobox(
+            history_row, textvariable=self.history_container_var,
+            state="readonly", width=1)
+        self.history_container_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.history_container_combo.bind("<<ComboboxSelected>>",
+                                          self._on_history_container_selected)
+        LocalizedButton(history_row, text="刷新", command=self._refresh_history_containers
+                        ).pack(side=tk.LEFT, padx=(8, 0))
+        self.history_status_lbl = LocalizedLabel(
+            self.history_frame, text="", bg=COLOR_CARD, fg=COLOR_TEXT_MUTED,
+            anchor=tk.W, wraplength=720)
+        self.history_status_lbl.pack(fill=tk.X, padx=16, pady=(6, 10))
+        self.history_containers = []
+        self.history_frame.pack_forget()
+
         form = tk.Frame(frame, bg=COLOR_CARD, relief=tk.SOLID, bd=1)
+        self.new_container_form = form
         form.pack(fill=tk.X, pady=8)
 
         row = 0
@@ -1229,6 +1271,89 @@ class WizardApp:
         preview = (f"{prefix}-" if prefix else "") + f"aisbench-test-{stamp}"
         self.container_prefix_preview_lbl.config(
             text=trf("容器名: {name}", name=preview))
+
+    def _on_container_mode_change(self):
+        reuse = self.container_mode_var.get() == "reuse"
+        if reuse:
+            self.new_container_form.pack_forget()
+            self.history_frame.pack(after=self.container_mode_frame, fill=tk.X, pady=8)
+            self.workdir_frame.pack_forget()
+            self.deploy_btn.config(text="使用所选容器", command=self._use_history_container)
+            self._refresh_history_containers()
+        else:
+            self.history_frame.pack_forget()
+            self.new_container_form.pack(after=self.container_mode_frame, fill=tk.X, pady=8)
+            self.workdir_frame.pack(after=self.new_container_form, fill=tk.X, pady=(8, 4))
+            self.deploy_btn.config(text="开始部署", command=self._start_deploy)
+
+    def _refresh_history_containers(self):
+        if not self.ssh.connected:
+            self.history_status_lbl.config(text="请先连接到远程主机", fg=COLOR_WARNING)
+            return
+        if not self.docker:
+            self.docker = DockerManager(self.ssh)
+        try:
+            containers = self.docker.list_managed_containers()
+        except Exception as exc:
+            self.history_containers = []
+            self.history_container_combo.config(values=[])
+            self.history_container_var.set("")
+            self.history_status_lbl.config(
+                text=trf("查询失败: {error}", error=exc), fg=COLOR_ERROR)
+            return
+        self.history_containers = containers
+        names = [item["name"] for item in containers]
+        self.history_container_combo.config(values=names)
+        if self.history_container_var.get() not in names:
+            self.history_container_var.set("")
+        self.history_status_lbl.config(
+            text=trf("共 {count} 个容器", count=len(names)) if names else "无可用历史容器",
+            fg=COLOR_TEXT_MUTED if names else COLOR_WARNING)
+        if self.history_container_var.get():
+            self._on_history_container_selected()
+
+    def _on_history_container_selected(self, event=None):
+        name = self.history_container_var.get()
+        item = next((c for c in self.history_containers if c["name"] == name), None)
+        if item:
+            self.history_status_lbl.config(
+                text=trf("镜像: {image}  ·  状态: {status}  ·  {created}",
+                         image=item["image"], status=item["status"],
+                         created=item["created"]), fg=COLOR_TEXT_MUTED)
+
+    def _use_history_container(self):
+        name = self.history_container_var.get().strip()
+        if not name:
+            showwarning("提示", "请选择历史容器")
+            return
+        if not self.docker:
+            self.docker = DockerManager(self.ssh)
+        ok, message, info = self.docker.attach_managed_container(name)
+        if not ok:
+            showerror("错误", message)
+            self._refresh_history_containers()
+            return
+        self.config_mgr = ConfigManager(self.docker)
+        self.deployed = True
+        self._container_selection_mode = "reuse"
+        self.model_path_var.set(info["model_path"])
+        self.dataset_path_var.set(self.docker.code_mount_path)
+        content = self.config_mgr.read_config_from_container()
+        if isinstance(content, str):
+            saved = self._parse_config_content(content)
+            for key, var in self.config_entry_vars.items():
+                if key.upper() in saved:
+                    var.set(saved[key.upper()])
+            if saved.get("MODEL_PATH"):
+                self.model_path_var.set(saved["MODEL_PATH"])
+        for key, value in {"container": name, "image": info["image"],
+                           "tar": info["image"], "model": self.model_path_var.get(),
+                           "zip": "-"}.items():
+            self.docker_info_labels[key].config(text=value or "-")
+        self._refresh_execution_target_display()
+        self.history_status_lbl.config(
+            text=trf("已选择容器: {name}", name=name), fg=COLOR_SUCCESS)
+        showinfo("成功", trf("已连接历史容器: {name}", name=name))
 
     def _on_image_source_change(self):
         """切换镜像来源: 执行机已有镜像 / 本地tar包"""
@@ -1475,6 +1600,7 @@ class WizardApp:
 
         # 临时部署目录(仅部署过程暂存镜像tar/代码, 容器创建后自动删除)
         workdir_frame = tk.Frame(frame, bg=COLOR_CARD, relief=tk.SOLID, bd=1)
+        self.workdir_frame = workdir_frame
         workdir_frame.pack(fill=tk.X, pady=(8, 4))
 
         LocalizedLabel(workdir_frame, text="临时部署目录:", bg=COLOR_CARD, fg=COLOR_TEXT,
@@ -1519,6 +1645,7 @@ class WizardApp:
 
         # 部署信息展示
         info_frame = tk.Frame(frame, bg=COLOR_CARD, relief=tk.SOLID, bd=1)
+        self.info_frame = info_frame
         info_frame.pack(fill=tk.X, pady=4)
 
         self.docker_info_labels = {}
@@ -2297,6 +2424,7 @@ class WizardApp:
         # 初始化ConfigManager
         self.config_mgr = ConfigManager(self.docker)
         self.deployed = True
+        self._container_selection_mode = "new"
         self.root.after(0, self._refresh_execution_target_display)
 
         # 设置DATASET_PATH
@@ -4027,8 +4155,11 @@ class WizardApp:
 
         # 步骤特定的刷新
         self._refresh_execution_target_display()
-        if step == 1 and self.ssh.connected and not self.remote_images:
-            self._refresh_remote_images()
+        if step == 1 and self.ssh.connected:
+            if self.container_mode_var.get() == "reuse":
+                self._refresh_history_containers()
+            elif not self.remote_images:
+                self._refresh_remote_images()
         if step == 2:
             self._sync_config_vars()
         if step == 4:
@@ -4042,6 +4173,19 @@ class WizardApp:
             showwarning("提示", "请先连接到远程主机")
             return
         if self.current_step == 1:
+            if self.container_mode_var.get() == "reuse":
+                if (self._container_selection_mode != "reuse" or not self.docker
+                        or self.docker.container_name != self.history_container_var.get()):
+                    showwarning("提示", "请先使用所选历史容器")
+                    return
+                if not self.docker.container_is_running():
+                    showwarning("提示", "所选容器未运行，请重新选择")
+                    return
+                self._show_step(self.current_step + 1)
+                return
+            if self._container_selection_mode == "reuse":
+                showwarning("提示", "请先部署新容器")
+                return
             image_mode = self.image_source_var.get()
             image_ready = (image_mode == "existing" and self.remote_image_var.get().strip()) or \
                           (image_mode == "upload" and self.tar_path.get().strip())

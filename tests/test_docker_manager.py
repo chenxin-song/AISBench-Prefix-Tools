@@ -154,6 +154,65 @@ class DockerManagerContainerTests(unittest.TestCase):
         self.assertEqual(containers[0]["name"], "aisbench-test-09300120")
         self.assertEqual(containers[1]["name"], "other-container")
 
+    def test_attach_existing_container_restores_image_and_model_path(self):
+        class AttachSSH(FakeSSHManager):
+            def execute(self, command, timeout=300):
+                self.commands.append(command)
+                if command.startswith("docker ps -a"):
+                    return 0, json.dumps({
+                        "Names": "aisbench-test-old", "Image": "aisbench:v3.1",
+                        "Status": "Up 2 hours", "Labels": "",
+                    }), ""
+                if command.startswith("docker inspect"):
+                    return 0, json.dumps([{
+                        "Type": "bind", "Source": "/models/a",
+                        "Destination": "/models/a",
+                    }]), ""
+                return 0, "", ""
+
+        ssh = AttachSSH()
+        manager = DockerManager(ssh)
+        ok, name, info = manager.attach_managed_container("aisbench-test-old")
+
+        self.assertTrue(ok)
+        self.assertEqual(name, manager.container_name)
+        self.assertEqual(manager.image_name, "aisbench:v3.1")
+        self.assertEqual(info["model_path"], "/models/a")
+        self.assertFalse(any(c.startswith("docker start") for c in ssh.commands))
+        self.assertTrue(any(c.startswith("docker exec aisbench-test-old test -d")
+                            for c in ssh.commands))
+
+    def test_attach_stopped_container_starts_it_and_rejects_missing_workspace(self):
+        class AttachSSH(FakeSSHManager):
+            def execute(self, command, timeout=300):
+                self.commands.append(command)
+                if command.startswith("docker ps -a"):
+                    return 0, json.dumps({
+                        "Names": "aisbench-test-old", "Image": "aisbench:v3.1",
+                        "Status": "Exited (0)", "Labels": "",
+                    }), ""
+                if command.startswith("docker inspect"):
+                    return 0, "[]", ""
+                if command.startswith("docker exec"):
+                    return 1, "", "missing"
+                return 0, "", ""
+
+        ssh = AttachSSH()
+        manager = DockerManager(ssh)
+        manager.container_name = "aisbench-test-current"
+        ok, message, _ = manager.attach_managed_container("aisbench-test-old")
+
+        self.assertFalse(ok)
+        self.assertIn("工作区", message)
+        self.assertIn("docker start aisbench-test-old", ssh.commands)
+        self.assertEqual(manager.container_name, "aisbench-test-current")
+
+    def test_attach_rejects_deleted_container(self):
+        ok, _, _ = self.manager.attach_managed_container("aisbench-test-gone")
+        self.assertFalse(ok)
+        self.assertIsNone(self.manager.container_name)
+        self.assertFalse(any(c.startswith("docker start") for c in self.ssh.commands))
+
     def test_write_file_in_container_uses_base64(self):
         self.manager.container_name = "aisbench-test-10101200"
         content = "MODEL_NAME = 'ds'\n"

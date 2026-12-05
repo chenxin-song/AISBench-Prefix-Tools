@@ -282,10 +282,14 @@ class ExecutionTargetDisplayTests(unittest.TestCase):
 
     def setUp(self):
         app = self.app
+        if app.container_mode_var.get() != "new":
+            app.container_mode_var.set("new")
+            app._on_container_mode_change()
         app._connected_identity = None
         app.docker = None
         app.config_mgr = None
         app.deployed = False
+        app._container_selection_mode = None
         app.remote_images = []
         app.remote_tar_path = ""
         app.config_data = {}
@@ -321,6 +325,45 @@ class ExecutionTargetDisplayTests(unittest.TestCase):
         self.assertIn("aisbench-test-1234",
                       app.target_container_lbl.cget("text"))
         self.assertIn("10.0.0.9:8000", app.target_service_lbl.cget("text"))
+
+    def test_history_mode_selects_container_for_config_and_tests(self):
+        app = self.app
+        app.ssh = self._fake_ssh("10.0.0.8")
+        docker = mock.Mock()
+        docker.container_name = None
+        docker.list_managed_containers.return_value = [{
+            "name": "aisbench-test-old", "image": "aisbench:v3.1",
+            "status": "Up 2 hours", "created": "2 hours ago",
+        }]
+        def attach(name):
+            docker.container_name = name
+            return True, name, {
+                "image": "aisbench:v3.1", "model_path": "/models/a",
+            }
+        docker.attach_managed_container.side_effect = attach
+        docker.code_mount_path = "/benchmark/ais_bench/aisbench_auto_tools_prefix-main"
+        docker.container_is_running.return_value = True
+        docker.read_file_in_container.return_value = (
+            'MODEL_NAME = "old-model"\nHOST_IP = "10.0.0.9"\n'
+            'HOST_PORT = "8000"\n')
+        app.docker = docker
+
+        app.container_mode_var.set("reuse")
+        app._on_container_mode_change()
+        self.assertFalse(app.new_container_form.winfo_manager())
+        self.assertIn("aisbench-test-old", app.history_container_combo.cget("values"))
+        app.history_container_var.set("aisbench-test-old")
+        with mock.patch.object(main, "showinfo"):
+            app._use_history_container()
+
+        self.assertTrue(app.deployed)
+        self.assertIs(app.config_mgr.docker, docker)
+        self.assertEqual(app.model_path_var.get(), "/models/a")
+        self.assertEqual(app.config_entry_vars["model_name"].get(), "old-model")
+        self.assertIn("aisbench-test-old", app.target_container_lbl.cget("text"))
+        app._show_step(1)
+        app._next_step()
+        self.assertEqual(app.current_step, 2)
 
     def test_target_bar_defaults_before_deploy_and_config(self):
         app = self.app

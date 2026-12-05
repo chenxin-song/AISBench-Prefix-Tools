@@ -319,6 +319,45 @@ class DockerManager:
                 container["test_state_label"] = describe_test_state(state, running)
         return containers
 
+    def attach_managed_container(self, name: str) -> Tuple[bool, str, dict]:
+        """Select an existing managed container for another test session."""
+        try:
+            container = next((item for item in self.list_managed_containers()
+                              if item["name"] == name), None)
+        except RuntimeError as exc:
+            return False, str(exc), {}
+        if container is None:
+            return False, tr("容器已不存在或不是本工具创建的容器"), {}
+
+        code, out, err = self.ssh.execute(
+            f"docker inspect --format '{{{{json .Mounts}}}}' {shlex.quote(name)}")
+        if code != 0:
+            return False, err.strip() or out.strip() or tr("无法读取容器挂载信息"), {}
+        try:
+            mounts = json.loads(out.strip())
+        except (TypeError, ValueError):
+            return False, tr("容器挂载信息无效"), {}
+        if not isinstance(mounts, list) or not all(isinstance(m, dict) for m in mounts):
+            return False, tr("容器挂载信息无效"), {}
+        model_path = next((mount.get("Destination", "") for mount in mounts
+                           if mount.get("Type") == "bind" and
+                           mount.get("Destination") == mount.get("Source")), "")
+
+        if not container["status"].startswith("Up"):
+            code, out, err = self.ssh.execute(f"docker start {shlex.quote(name)}")
+            if code != 0:
+                return False, err.strip() or out.strip() or tr("容器启动失败"), {}
+
+        code, out, err = self.ssh.execute(
+            f"docker exec {shlex.quote(name)} test -d {shlex.quote(self.code_mount_path)}")
+        if code != 0:
+            return False, tr("容器内测试代码工作区不存在，请重新部署"), {}
+
+        self.container_name = name
+        self.image_name = container["image"]
+        self.code_host_path = ""
+        return True, name, {**container, "model_path": model_path}
+
     def test_state_path(self) -> str:
         """容器内测试状态标记文件路径"""
         return f"{self.code_mount_path}/{self.TEST_STATE_FILENAME}"

@@ -15,6 +15,26 @@ CURRENT_LANGUAGE = "zh"
 
 TRANSLATIONS = {
     "en": {
+        "新建容器": "Create new container",
+        "使用历史容器": "Use existing container",
+        "当前执行机上的历史容器:": "Existing containers on this host:",
+        "使用所选容器": "Use selected container",
+        "无可用历史容器": "No existing containers available",
+        "请选择历史容器": "Select an existing container",
+        "请先使用所选历史容器": "Use the selected container first",
+        "请先部署新容器": "Deploy a new container first",
+        "所选容器未运行，请重新选择": "Selected container is not running; select it again",
+        "已选择容器: {name}": "Selected container: {name}",
+        "已连接历史容器: {name}": "Connected to existing container: {name}",
+        "镜像: {image}  ·  状态: {status}  ·  {created}":
+            "Image: {image}  ·  Status: {status}  ·  {created}",
+        "容器已不存在或不是本工具创建的容器":
+            "Container no longer exists or is not managed by this tool",
+        "无法读取容器挂载信息": "Cannot read container mounts",
+        "容器挂载信息无效": "Invalid container mounts",
+        "容器启动失败": "Failed to start container",
+        "容器内测试代码工作区不存在，请重新部署":
+            "Test workspace is missing inside the container; deploy again",
         "SSH连接": "SSH Connection",
         "AISBench容器部署": "AISBench container deployment",
         "AISBench参数配置": "AISBench parameter configuration",
