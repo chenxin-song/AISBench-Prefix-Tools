@@ -262,7 +262,7 @@ class FakeDeploySSH:
 
 
 class ExecutionTargetDisplayTests(unittest.TestCase):
-    """连接执行机后, 后续步骤需持续显示执行机/服务/容器; 切换执行机时丢弃旧缓存"""
+    """连接执行机后, 各机器的部署与配置状态独立保存。"""
 
     @classmethod
     def setUpClass(cls):
@@ -283,6 +283,8 @@ class ExecutionTargetDisplayTests(unittest.TestCase):
     def setUp(self):
         app = self.app
         app._connected_identity = None
+        app._active_target = None
+        app._targets = {}
         app.docker = None
         app.config_mgr = None
         app.deployed = False
@@ -333,7 +335,7 @@ class ExecutionTargetDisplayTests(unittest.TestCase):
         self.assertIn("未部署", app.target_container_lbl.cget("text"))
         self.assertIn("未配置", app.target_service_lbl.cget("text"))
 
-    def test_switching_execution_host_discards_previous_cache(self):
+    def test_switching_execution_host_restores_previous_cache(self):
         app = self.app
         # 模拟旧执行机上的部署/配置/日志状态
         app._connected_identity = ("10.0.0.1", 22, "root")
@@ -348,16 +350,24 @@ class ExecutionTargetDisplayTests(unittest.TestCase):
         app.remote_tar_path = "/tmp/old.tar"
         app.config_data = {"HOST_IP": "10.0.0.1"}
         app.remote_image_var.set("aisbench:v3.1")
+        app.model_path_var.set("/models/old")
+        app.config_entry_vars["host_ip"].set("10.0.0.10")
+        app.config_entry_vars["model_name"].set("model-old")
         app.docker_info_labels["container"].config(text="aisbench-test-old")
         app.docker_log.insert("1.0", "old deploy log\n")
         app.exec_log.insert("1.0", "old exec log\n")
         app._show_step(3)
+        old_ssh = app.ssh
+        old_identity = ("10.0.0.1", 22, "root")
+        app._active_target = old_identity
+        app._targets[old_identity] = {"ssh": old_ssh,
+                                      "state": app._capture_target_state()}
 
         # 连接到新执行机
-        app.ssh = self._fake_ssh("10.0.0.2", 22, "root")
+        new_ssh = self._fake_ssh("10.0.0.2", 22, "root")
         with mock.patch("main.showinfo"):
             with mock.patch.object(app, "_start_residual_scan"):
-                app._on_connect_result(True, "连接成功: 10.0.0.2:22")
+                app._on_connect_result(True, "连接成功: 10.0.0.2:22", new_ssh)
 
         self.assertEqual(app._connected_identity, ("10.0.0.2", 22, "root"))
         self.assertIsNone(app.docker)
@@ -370,8 +380,53 @@ class ExecutionTargetDisplayTests(unittest.TestCase):
         self.assertEqual(app.docker_info_labels["container"].cget("text"), "-")
         self.assertEqual(app.docker_log.get("1.0", "end-1c"), "")
         self.assertEqual(app.exec_log.get("1.0", "end-1c"), "")
-        self.assertEqual(app.current_step, 0)
+        self.assertEqual(app.current_step, 3)
         self.assertIn("10.0.0.2", app.target_host_lbl.cget("text"))
+        self.assertIs(app._targets[old_identity]["ssh"], old_ssh)
+        self.assertTrue(old_ssh.connected)
+        app.config_entry_vars["host_ip"].set("10.0.0.20")
+        app.config_entry_vars["model_name"].set("model-new")
+
+        app._activate_target(old_identity)
+        self.assertIs(app.docker, docker)
+        self.assertTrue(app.deployed)
+        self.assertEqual(app.remote_image_var.get(), "aisbench:v3.1")
+        self.assertEqual(app.model_path_var.get(), "/models/old")
+        self.assertEqual(app.config_entry_vars["host_ip"].get(), "10.0.0.10")
+        self.assertEqual(app.config_entry_vars["model_name"].get(), "model-old")
+        self.assertEqual(app.docker_log.get("1.0", "end-1c"), "old deploy log\n")
+        self.assertEqual(app.exec_log.get("1.0", "end-1c"), "old exec log\n")
+        app._activate_target(("10.0.0.2", 22, "root"))
+        self.assertEqual(app.config_entry_vars["host_ip"].get(), "10.0.0.20")
+        self.assertEqual(app.config_entry_vars["model_name"].get(), "model-new")
+
+    def test_multi_machine_dialog_loads_registered_deployments(self):
+        from multi_machine_dialog import MultiMachineDialog
+
+        app = self.app
+        first = ("10.0.0.1", 22, "root")
+        second = ("10.0.0.2", 22, "root")
+        app.ssh = self._fake_ssh(first[0])
+        app.docker = mock.Mock(container_name="aisbench-a")
+        app._active_target = first
+        app._targets[first] = {"ssh": app.ssh,
+                               "state": app._capture_target_state()}
+        other_ssh = self._fake_ssh(second[0])
+        other_docker = mock.Mock(container_name="aisbench-b")
+        other_state = app._capture_target_state()
+        other_state["docker"] = other_docker
+        app._targets[second] = {"ssh": other_ssh, "state": other_state}
+
+        dialog = MultiMachineDialog(app)
+        try:
+            self.assertEqual(len(dialog.targets), 2)
+            self.assertEqual(len(dialog.tree.selection()), 2)
+            self.assertEqual({target.docker.container_name
+                              for target in dialog.targets.values()},
+                             {"aisbench-a", "aisbench-b"})
+        finally:
+            dialog._close()
+        other_ssh.disconnect.assert_not_called()
 
     def test_reconnect_same_host_keeps_cache(self):
         app = self.app
@@ -383,16 +438,22 @@ class ExecutionTargetDisplayTests(unittest.TestCase):
         app.deployed = True
         app.docker_info_labels["container"].config(text="aisbench-test-same")
         app._show_step(3)
+        identity = ("10.0.0.1", 22, "root")
+        app._active_target = identity
+        app._targets[identity] = {"ssh": app.ssh,
+                                  "state": app._capture_target_state()}
+        new_ssh = self._fake_ssh("10.0.0.1")
 
         with mock.patch("main.showinfo"):
             with mock.patch.object(app, "_start_residual_scan"):
-                app._on_connect_result(True, "连接成功: 10.0.0.1:22")
+                app._on_connect_result(True, "连接成功: 10.0.0.1:22", new_ssh)
 
         self.assertIsNotNone(app.docker)
         self.assertTrue(app.deployed)
         self.assertEqual(app.current_step, 3)
         self.assertIn("aisbench-test-same",
                       app.target_container_lbl.cget("text"))
+        self.assertIs(app.docker.ssh, new_ssh)
 
 
 class LiveLogAbnormalTests(unittest.TestCase):

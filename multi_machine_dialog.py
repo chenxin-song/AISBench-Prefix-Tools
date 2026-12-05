@@ -1,6 +1,6 @@
 """Tkinter controls for concurrent comparison runs."""
 
-import os
+import re
 import shlex
 import threading
 import tkinter as tk
@@ -18,6 +18,7 @@ class MultiMachineDialog:
     def __init__(self, app):
         self.app = app
         self.targets = {}
+        self.borrowed = set()
         self.results = {}
         self.pending = set()
         self.cancel = threading.Event()
@@ -29,10 +30,23 @@ class MultiMachineDialog:
         self.window.grab_set()
         self.window.protocol("WM_DELETE_WINDOW", self._close)
         self._build()
-        if app.ssh.connected and app.docker and app.docker.container_name:
-            name = app.ssh.host.replace(":", "_")
-            self.targets[name] = TestTarget(name, app.ssh, app.docker)
-            self._update_row(name, "已连接", app.docker.container_name)
+        for identity, record in app._targets.items():
+            ssh = record["ssh"]
+            docker = (app.docker if identity == app._active_target else
+                      record["state"]["docker"])
+            if not ssh.connected or not docker or not docker.container_name:
+                continue
+            base = re.sub(r"[^A-Za-z0-9_.-]", "_", f"host_{ssh.host}_{ssh.port}")
+            name = base
+            suffix = 2
+            while name in self.targets:
+                name = f"{base}_{suffix}"
+                suffix += 1
+            self.targets[name] = TestTarget(name, ssh, docker)
+            self.borrowed.add(name)
+            self._update_row(name, "已连接", docker.container_name)
+        self.tree.selection_set(self.tree.get_children())
+        self.progress.config(text=f"已加载 {len(self.targets)} 台已部署测试机")
 
     def _build(self):
         form = tk.LabelFrame(self.window, text="添加已部署的测试机", padx=10, pady=8)
@@ -61,12 +75,15 @@ class MultiMachineDialog:
         self.add_button.grid(row=3, column=4, sticky=tk.E)
 
         columns = ("name", "host", "container", "status")
-        self.tree = ttk.Treeview(self.window, columns=columns, show="headings", height=7)
+        self.tree = ttk.Treeview(self.window, columns=columns, show="headings",
+                                 selectmode="extended", height=7)
         for key, title, width in [("name", "名称", 130), ("host", "SSH 主机", 190),
                                   ("container", "容器", 330), ("status", "状态", 180)]:
             self.tree.heading(key, text=title)
             self.tree.column(key, width=width)
         self.tree.pack(fill=tk.X, padx=10)
+        tk.Label(self.window, text="选中本次参与测试的机器（Ctrl 可多选）"
+                 ).pack(anchor=tk.W, padx=10, pady=(3, 0))
         tk.Button(self.window, text="移除选中机器", command=self._remove).pack(
             anchor=tk.W, padx=10, pady=5)
 
@@ -187,6 +204,7 @@ class MultiMachineDialog:
         if docker:
             self.targets[name] = TestTarget(name, ssh, docker)
             self._update_row(name, "已连接")
+            self.tree.selection_add(name)
             self.password.set("")
             self.progress.config(text=f"已连接 {len(self.targets)} 台测试机")
         else:
@@ -198,16 +216,21 @@ class MultiMachineDialog:
             return
         for name in self.tree.selection():
             target = self.targets.pop(name)
-            if target.ssh is not self.app.ssh:
+            if name not in self.borrowed:
                 target.ssh.disconnect()
+            self.borrowed.discard(name)
             self.tree.delete(name)
 
     def _start(self):
         if self.app._test_running:
             showwarning("提示", "请等待当前单机测试结束")
             return
-        if len(self.targets) < 2:
-            showwarning("提示", "请至少连接两台测试机")
+        if self.app._deploy_running or self.app._cleanup_running:
+            showwarning("提示", "请等待当前部署或清理完成")
+            return
+        selected = list(self.tree.selection())
+        if len(selected) < 2:
+            showwarning("提示", "请至少选择两台已部署的测试机")
             return
         if not self.app.designer.test_cases:
             showwarning("提示", "请先生成测试用例")
@@ -223,17 +246,19 @@ class MultiMachineDialog:
             return
         self.cancel.clear()
         self.results.clear()
-        self.pending = set(self.targets)
+        self.pending = set(selected)
+        self._run_target_count = len(selected)
         self.start_button.config(state=tk.DISABLED)
         self.stop_button.config(state=tk.NORMAL)
         self.compare_button.config(state=tk.DISABLED)
         commands = self.app.designer.generate_commands()
         script, log_dir_name = self.app.designer.generate_shell_script(commands)
         self.progress.config(text=f"运行中: {len(self.pending)} 台")
-        for target in self.targets.values():
-            self._update_row(target.name, "运行中")
+        for target_name in selected:
+            self._update_row(target_name, "运行中")
         run_name = f"{name}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
-        run_parallel(list(self.targets.values()), script, log_dir_name,
+        run_parallel([self.targets[target_name] for target_name in selected],
+                     script, log_dir_name,
                      self.output_dir.get().strip(), run_name, self.cancel,
                      lambda target, message: self.app.root.after(
                          0, lambda: self._append(f"[{target}] {message}")),
@@ -255,7 +280,7 @@ class MultiMachineDialog:
             self.stop_button.config(state=tk.DISABLED)
             self.compare_button.config(state=tk.NORMAL if len(self.results) >= 2
                                        else tk.DISABLED)
-            self.progress.config(text=f"完成: {len(self.results)}/{len(self.targets)} 台")
+            self.progress.config(text=f"完成: {len(self.results)}/{self._run_target_count} 台")
 
     def _stop(self):
         self.cancel.set()
@@ -279,7 +304,7 @@ class MultiMachineDialog:
         if self.pending:
             showwarning("提示", "请先终止测试并等待任务结束")
             return
-        for target in self.targets.values():
-            if target.ssh is not self.app.ssh:
+        for name, target in self.targets.items():
+            if name not in self.borrowed:
                 target.ssh.disconnect()
         self.window.destroy()

@@ -326,6 +326,10 @@ class WizardApp:
 
         # 核心组件
         self.ssh = SSHManager()
+        self._targets = {}
+        self._active_target = None
+        self._deploy_running = False
+        self._cleanup_running = False
         self.docker: Optional[DockerManager] = None
         self.config_mgr: Optional[ConfigManager] = None
         self.designer = TestDesigner()
@@ -342,7 +346,7 @@ class WizardApp:
         self.remote_tar_path = ""
         self.remote_images = []
         self.deployed = False
-        # 当前已连接的执行机标识(host, port, user); 切换执行机时用于丢弃旧缓存
+        # 当前选中的执行机标识(host, port, user)
         self._connected_identity = None
         self.image_source_var = tk.StringVar(value="existing")
         self.remote_image_var = tk.StringVar()
@@ -373,6 +377,7 @@ class WizardApp:
         self.output_length_vars = {}
 
         self._build_ui()
+        self._blank_target_state = self._capture_target_state()
 
         # 日志处理器 (部署日志/执行日志, 处理\r进度条单行刷新)
         self._docker_log_handler = LiveLogHandler(self.docker_log)
@@ -706,6 +711,7 @@ class WizardApp:
 
         # ---- 回到原步骤(不跳转) 并恢复滚动位置 ----
         self._show_step(self.current_step)
+        self._refresh_target_controls()
         if snapshot.get("scroll") and hasattr(self, "_content_canvas"):
             self._content_canvas.yview_moveto(snapshot["scroll"][0])
         self.root.update_idletasks()
@@ -722,6 +728,17 @@ class WizardApp:
         self.next_btn = LocalizedTtkButton(nav_frame, text="下一步 >", command=self._next_step,
                                    style="Accent.TButton")
         self.next_btn.pack(side=tk.RIGHT)
+
+        selector_bar = tk.Frame(parent, bg=COLOR_BG)
+        selector_bar.pack(side=tk.TOP, fill=tk.X, pady=(0, 5))
+        LocalizedLabel(selector_bar, text="当前测试机:", bg=COLOR_BG,
+                       fg=COLOR_TEXT).pack(side=tk.LEFT, padx=(2, 8))
+        self.target_choice = tk.StringVar()
+        self.target_combo = ttk.Combobox(selector_bar,
+                                         textvariable=self.target_choice,
+                                         state="readonly", width=38)
+        self.target_combo.pack(side=tk.LEFT)
+        self.target_combo.bind("<<ComboboxSelected>>", self._on_target_selected)
 
         # 执行目标栏: 连接执行机后, 后续步骤持续显示任务所在执行机/服务/容器
         target_bar = tk.Frame(parent, bg=COLOR_CARD, relief=tk.SOLID, bd=1)
@@ -899,7 +916,7 @@ class WizardApp:
         btn_frame = tk.Frame(frame, bg=COLOR_BG)
         btn_frame.pack(fill=tk.X, pady=12)
 
-        self.connect_btn = LocalizedButton(btn_frame, text="测试连接", bg=COLOR_PRIMARY,
+        self.connect_btn = LocalizedButton(btn_frame, text="连接并添加", bg=COLOR_PRIMARY,
                                     fg="white", font=("Segoe UI", 9, "bold"),
                                     relief=tk.FLAT, padx=16, pady=4,
                                     command=self._test_connection)
@@ -909,6 +926,18 @@ class WizardApp:
                                         fg=COLOR_TEXT_MUTED, font=("Segoe UI", 9))
         self.conn_status_lbl.pack(side=tk.LEFT, padx=12)
 
+        LocalizedLabel(frame, text="已连接的测试机", bg=COLOR_BG,
+                       fg=COLOR_TEXT, font=("Segoe UI", 9, "bold")
+                       ).pack(anchor=tk.W, pady=(8, 3))
+        self.target_list = ttk.Treeview(frame, columns=("address", "container"),
+                                        show="headings", height=5)
+        self.target_list.heading("address", text="SSH 地址")
+        self.target_list.heading("container", text="部署容器")
+        self.target_list.column("address", width=290)
+        self.target_list.column("container", width=330)
+        self.target_list.pack(fill=tk.X)
+        self.target_list.bind("<Double-1>", self._on_target_list_selected)
+
     def _browse_key_file(self):
         path = filedialog.askopenfilename(
             title=tr("选择SSH密钥文件"),
@@ -917,15 +946,175 @@ class WizardApp:
         if path:
             self.conn_key.set(path)
 
+    @staticmethod
+    def _target_identity(ssh):
+        return (ssh.host, ssh.port, ssh.username)
+
+    @staticmethod
+    def _target_label(identity):
+        host, port, user = identity
+        return f"{user}@{host}:{port}"
+
+    def _capture_target_state(self):
+        """Keep host-specific wizard values while another host is active."""
+        vars_to_keep = ("image_source_var", "remote_image_var", "image_filter_var",
+                        "code_source_var", "tar_path", "zip_path", "work_dir_var",
+                        "container_prefix_var", "model_path_var", "dataset_path_var",
+                        "pod_info_var")
+        values = {name: getattr(self, name).get() for name in vars_to_keep
+                  if hasattr(self, name)}
+        return {
+            "docker": self.docker, "config_mgr": self.config_mgr,
+            "deployed": self.deployed, "remote_images": list(self.remote_images),
+            "remote_tar_path": self.remote_tar_path,
+            "config_data": dict(self.config_data), "values": values,
+            "config_values": {key: var.get() for key, var in
+                              self.config_entry_vars.items()},
+            "docker_info": {key: label.cget("text") for key, label in
+                            self.docker_info_labels.items()},
+            "docker_log": self.docker_log.get("1.0", "end-1c"),
+            "exec_log": self.exec_log.get("1.0", "end-1c"),
+            "config_status": (self.config_status_lbl.cget("text"),
+                              self.config_status_lbl.cget("fg")),
+            "image_status": (self.image_list_status.cget("text"),
+                             self.image_list_status.cget("fg")),
+            "work_dir_status": (self.work_dir_status.cget("text"),
+                                self.work_dir_status.cget("fg")),
+            "residual_status": (self.residual_status_lbl.cget("text"),
+                                self.residual_status_lbl.cget("fg")),
+            "config_preview": self.config_preview.get("1.0", "end-1c"),
+            "result_rows": [self.results_tree.item(iid)["values"] for iid in
+                            self.results_tree.get_children()],
+            "results_info": self.results_info_lbl.cget("text"),
+            "current_result_dir": getattr(self, "current_result_dir", ""),
+            "current_report_path": getattr(self, "current_report_path", ""),
+        }
+
+    def _save_active_target(self):
+        if self._active_target in self._targets:
+            self._targets[self._active_target]["state"] = self._capture_target_state()
+
+    def _restore_target_state(self, state):
+        self.docker = state["docker"]
+        self.config_mgr = state["config_mgr"]
+        self.deployed = state["deployed"]
+        self.remote_images = list(state["remote_images"])
+        self.remote_tar_path = state["remote_tar_path"]
+        self.config_data = dict(state["config_data"])
+        for name, value in state["values"].items():
+            getattr(self, name).set(value)
+        for key, value in state["config_values"].items():
+            self.config_entry_vars[key].set(value)
+        self._apply_image_filter()
+        self._on_image_source_change()
+        self._on_code_source_change()
+        for key, value in state["docker_info"].items():
+            self.docker_info_labels[key].config(text=value)
+        for widget, value in ((self.docker_log, state["docker_log"]),
+                              (self.config_preview, state["config_preview"])):
+            widget.delete("1.0", tk.END)
+            widget.insert("1.0", value)
+        self.exec_log.delete("1.0", tk.END)
+        self._clear_exec_abnormal_entries()
+        self._restore_exec_log_snapshot(state["exec_log"])
+        status, color = state["config_status"]
+        self.config_status_lbl.config(text=status, fg=color)
+        for label, key in ((self.image_list_status, "image_status"),
+                           (self.work_dir_status, "work_dir_status"),
+                           (self.residual_status_lbl, "residual_status")):
+            text, color = state[key]
+            label.config(text=text, fg=color)
+        self._clear_results_table(state["results_info"])
+        for values in state["result_rows"]:
+            self.results_tree.insert("", tk.END, values=values)
+        self.current_result_dir = state["current_result_dir"]
+        self.current_report_path = state["current_report_path"]
+        self.open_result_btn.config(state=tk.NORMAL if self.current_result_dir
+                                    else tk.DISABLED)
+        self.open_report_btn.config(state=tk.NORMAL if self.current_report_path
+                                    else tk.DISABLED)
+        self.cleanup_btn.config(state=tk.NORMAL if self.docker and
+                                self.docker.container_name else tk.DISABLED)
+        self._update_config_path_label()
+        self._refresh_execution_target_display()
+
+    def _refresh_target_controls(self):
+        labels = [self._target_label(identity) for identity in self._targets]
+        if hasattr(self, "target_combo"):
+            self.target_combo.config(values=labels)
+            self.target_choice.set(self._target_label(self._active_target)
+                                   if self._active_target else "")
+        if hasattr(self, "target_list"):
+            for iid in self.target_list.get_children():
+                self.target_list.delete(iid)
+            for index, (identity, record) in enumerate(self._targets.items()):
+                docker = (self.docker if identity == self._active_target else
+                          record["state"]["docker"])
+                self.target_list.insert("", tk.END, iid=str(index), values=(
+                    self._target_label(identity),
+                    docker.container_name if docker and docker.container_name else "未部署"))
+
+    def _can_switch_target(self):
+        if self._deploy_running or self._test_running or self._cleanup_running:
+            showwarning("提示", "部署或测试进行中，请等待完成后切换测试机")
+            self._refresh_target_controls()
+            return False
+        return True
+
+    def _activate_target(self, identity):
+        if identity == self._active_target or identity not in self._targets:
+            return
+        if not self._can_switch_target():
+            return
+        self._save_active_target()
+        self._active_target = identity
+        record = self._targets[identity]
+        self.ssh = record["ssh"]
+        self._connected_identity = identity
+        self._restore_target_state(record["state"])
+        self.conn_vars["host"].set(identity[0])
+        self.conn_vars["port"].set(str(identity[1]))
+        self.conn_vars["user"].set(identity[2])
+        self.conn_password.set("")
+        self.conn_key.set("")
+        self.conn_status_lbl.config(text=f"已连接: {identity[0]}", fg=COLOR_SUCCESS)
+        self.status_lbl.config(text="● 已连接", fg=COLOR_SUCCESS)
+        self._refresh_target_controls()
+
+    def _on_target_selected(self, _event=None):
+        selected = self.target_choice.get()
+        for identity in self._targets:
+            if self._target_label(identity) == selected:
+                self._activate_target(identity)
+                break
+
+    def _on_target_list_selected(self, _event=None):
+        selected = self.target_list.selection()
+        if selected:
+            identity = list(self._targets)[int(selected[0])]
+            self._activate_target(identity)
+
     def _test_connection(self):
         host = self.conn_vars["host"].get().strip()
-        port = int(self.conn_vars["port"].get().strip() or "22")
+        try:
+            port = int(self.conn_vars["port"].get().strip() or "22")
+            if not 1 <= port <= 65535:
+                raise ValueError()
+        except ValueError:
+            showwarning("提示", "SSH 端口必须为 1-65535")
+            return
         user = self.conn_vars["user"].get().strip()
         password = self.conn_password.get().strip() or None
         key_path = self.conn_key.get().strip() or None
 
         if not host or not user:
             showwarning("提示", "请填写IP和用户名")
+            return
+        identity = (host, port, user)
+        if identity in self._targets and self._targets[identity]["ssh"].connected:
+            self._activate_target(identity)
+            return
+        if not self._can_switch_target():
             return
         if not password and not key_path:
             showwarning("提示", "请填写密码或密钥文件路径")
@@ -935,37 +1124,38 @@ class WizardApp:
         self.conn_status_lbl.config(text="正在连接...", fg=COLOR_WARNING)
 
         def _do_connect():
-            # 切换执行机时先断开旧会话, 避免旧连接残留
-            if getattr(self.ssh, "connected", False):
-                current = (getattr(self.ssh, "host", ""),
-                           getattr(self.ssh, "port", 22),
-                           getattr(self.ssh, "username", ""))
-                if current != (host, port, user) and hasattr(self.ssh, "disconnect"):
-                    try:
-                        self.ssh.disconnect()
-                    except Exception:
-                        pass
-            ok, msg = self.ssh.connect(host, port, user, password, key_path)
-            self.root.after(0, lambda: self._on_connect_result(ok, msg))
+            candidate = SSHManager()
+            ok, msg = candidate.connect(host, port, user, password, key_path)
+            if not ok:
+                candidate.disconnect()
+            self.root.after(0, lambda: self._on_connect_result(ok, msg, candidate))
 
         threading.Thread(target=_do_connect, daemon=True).start()
 
-    def _on_connect_result(self, ok, msg):
-        self.connect_btn.config(state=tk.NORMAL, text="测试连接")
+    def _on_connect_result(self, ok, msg, candidate=None):
+        self.connect_btn.config(state=tk.NORMAL, text="连接并添加")
         if ok:
-            identity = (getattr(self.ssh, "host", ""),
-                        getattr(self.ssh, "port", 22),
-                        getattr(self.ssh, "username", ""))
-            previous = getattr(self, "_connected_identity", None)
-            switched = previous is not None and identity != previous
-            if switched:
-                self._discard_previous_execution_target()
-            self._connected_identity = identity
+            ssh = candidate or self.ssh
+            identity = self._target_identity(ssh)
+            if identity in self._targets:
+                old_ssh = self._targets[identity]["ssh"]
+                if old_ssh is not ssh and old_ssh.connected:
+                    old_ssh.disconnect()
+                self._targets[identity]["ssh"] = ssh
+                docker = (self.docker if identity == self._active_target else
+                          self._targets[identity]["state"]["docker"])
+                if docker:
+                    docker.ssh = ssh
+            else:
+                self._targets[identity] = {
+                    "ssh": ssh, "state": self._blank_target_state}
+            if identity != self._active_target:
+                self._activate_target(identity)
+            else:
+                self.ssh = ssh
+                self._connected_identity = identity
+                self._refresh_target_controls()
             self._refresh_execution_target_display()
-            if switched:
-                msg = (msg + "\n\n"
-                       + tr("已切换执行机，上一台执行机的容器/镜像/配置缓存已丢弃，"
-                            "请从步骤2重新部署。"))
             self.conn_status_lbl.config(text=msg.split("\n")[0], fg=COLOR_SUCCESS)
             self.status_lbl.config(text="● 已连接", fg=COLOR_SUCCESS)
             showinfo("成功", msg)
@@ -1013,44 +1203,6 @@ class WizardApp:
         else:
             self.target_service_lbl.config(
                 text=f"{tr('服务:')} {tr('未配置')}", fg=COLOR_TEXT_MUTED)
-
-    def _discard_previous_execution_target(self):
-        """切换执行机后丢弃上一台执行机的缓存信息(容器/镜像/配置/日志状态)"""
-        self.docker = None
-        self.config_mgr = None
-        self.deployed = False
-        self.remote_images = []
-        self.remote_tar_path = ""
-        self.config_data = {}
-
-        if hasattr(self, "remote_image_var"):
-            self.remote_image_var.set("")
-        if hasattr(self, "remote_image_combo"):
-            self.remote_image_combo.config(values=[])
-        if hasattr(self, "image_list_status"):
-            self.image_list_status.config(
-                text=tr("尚未查询"), fg=COLOR_TEXT_MUTED)
-        if hasattr(self, "docker_info_labels"):
-            for lbl in self.docker_info_labels.values():
-                lbl.config(text="-")
-        if hasattr(self, "residual_status_lbl"):
-            self.residual_status_lbl.config(text=tr("未扫描"),
-                                            fg=COLOR_TEXT_MUTED)
-        if hasattr(self, "docker_log"):
-            self.docker_log.delete("1.0", tk.END)
-        if hasattr(self, "exec_log"):
-            self.exec_log.delete("1.0", tk.END)
-        if hasattr(self, "exec_abnormal_tree"):
-            self._clear_exec_abnormal_entries()
-        if hasattr(self, "config_status_lbl"):
-            self.config_status_lbl.config(text="")
-        if hasattr(self, "cleanup_btn"):
-            self.cleanup_btn.config(state=tk.DISABLED)
-
-        # 新执行机需要重新部署, 回到步骤1(SSH连接)重新走流程
-        self.current_step = 0
-        self._show_step(0)
-        self._refresh_execution_target_display()
 
     # ============================================================
     #  Step 1: AISBench容器部署
@@ -1665,17 +1817,21 @@ class WizardApp:
             return
         if not self.docker:
             self.docker = DockerManager(self.ssh)
+        identity = self._active_target
+        docker = self.docker
 
         def _do_scan():
             try:
-                containers = self.docker.list_managed_containers(
+                containers = docker.list_managed_containers(
                     include_test_state=True)
             except Exception:
                 self.root.after(0, lambda: self.residual_status_lbl.config(
-                    text="扫描失败(可稍后重试)", fg=COLOR_ERROR))
+                    text="扫描失败(可稍后重试)", fg=COLOR_ERROR)
+                    if identity == self._active_target else None)
                 return
             self.root.after(0, lambda: self._on_residual_scan_result(
-                containers, prompt_if_found))
+                containers, prompt_if_found) if identity == self._active_target
+                else None)
 
         self.residual_status_lbl.config(text="正在扫描残留容器...", fg=COLOR_TEXT_MUTED)
         threading.Thread(target=_do_scan, daemon=True).start()
@@ -2097,6 +2253,7 @@ class WizardApp:
         self._docker_log_handler.reset()
         self.docker_log.delete(1.0, tk.END)
         self.deploy_btn.config(state=tk.DISABLED, text="部署中...")
+        self._deploy_running = True
         self.cancel_deploy_btn.config(state=tk.NORMAL)
         self.clean_work_dir_btn.config(state=tk.DISABLED)
 
@@ -2113,6 +2270,7 @@ class WizardApp:
             )
             # 结束后恢复UI
             def _restore():
+                self._deploy_running = False
                 self.deploy_btn.config(state=tk.NORMAL, text="重新部署")
                 self.cancel_deploy_btn.config(state=tk.DISABLED)
                 self.clean_work_dir_btn.config(state=tk.NORMAL)
@@ -2122,6 +2280,7 @@ class WizardApp:
                 if self._flush_timer_id:
                     self.root.after_cancel(self._flush_timer_id)
                     self._flush_timer_id = None
+                self._refresh_target_controls()
             self.root.after(0, _restore)
 
         threading.Thread(target=_do_deploy, daemon=True).start()
@@ -3926,6 +4085,7 @@ class WizardApp:
                 return
 
         self.cleanup_btn.config(state=tk.DISABLED, text="清理中...")
+        self._cleanup_running = True
 
         def _do_cleanup():
             self._log_exec("\n===== 清理远程环境 =====\n")
@@ -3979,10 +4139,12 @@ class WizardApp:
                 "  如需再次执行测试用例, 请从步骤2 AISBench容器部署重新开始。\n"))
 
             def _restore_cleanup():
+                self._cleanup_running = False
                 self.cleanup_btn.config(state=tk.DISABLED, text="清理环境")
                 self._refresh_execution_target_display()
+                self._refresh_target_controls()
                 if getattr(self, '_exit_after_cleanup', False):
-                    self.ssh.disconnect()
+                    self._disconnect_all_targets()
                     self.root.destroy()
                 else:
                     showinfo("清理完成",
@@ -4110,14 +4272,21 @@ class WizardApp:
         """完成"""
         if self._exit_check_cleanup() and \
                 askyesno("完成", "测试已完成，是否退出程序?"):
-            self.ssh.disconnect()
+            self._disconnect_all_targets()
             self.root.destroy()
 
     def _on_close_window(self):
         """点击窗口×按钮: 环境未清理时提醒后再退出"""
         if self._exit_check_cleanup():
-            self.ssh.disconnect()
+            self._disconnect_all_targets()
             self.root.destroy()
+
+    def _disconnect_all_targets(self):
+        sessions = {id(record["ssh"]): record["ssh"]
+                    for record in self._targets.values()}
+        sessions[id(self.ssh)] = self.ssh
+        for ssh in sessions.values():
+            ssh.disconnect()
 
     def run(self):
         """运行应用"""
