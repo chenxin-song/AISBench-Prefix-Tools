@@ -64,6 +64,25 @@ def sanitize_task_name(name: str, max_length: int = 80) -> str:
     return cleaned
 
 
+def parse_case_indices(value: str, count: int) -> list[int]:
+    """解析逗号和范围形式的用例编号，保留输入顺序并去重。"""
+    if not value.strip():
+        return list(range(1, count + 1))
+    indices = []
+    for part in value.split(','):
+        match = re.fullmatch(r'\s*(\d+)\s*(?:-\s*(\d+)\s*)?', part)
+        if not match:
+            raise ValueError("用例编号格式错误，请输入如 1,3-5")
+        start = int(match.group(1))
+        end = int(match.group(2) or start)
+        if start < 1 or end > count or start > end:
+            raise ValueError(f"用例编号必须在 1-{count} 范围内，且范围起点不大于终点")
+        for index in range(start, end + 1):
+            if index not in indices:
+                indices.append(index)
+    return indices
+
+
 # ============================================================
 #  样式常量
 # ============================================================
@@ -566,6 +585,8 @@ class WizardApp:
             snapshot["local_output"] = self.local_output_var.get()
         if hasattr(self, "task_name_var"):
             snapshot["task_name"] = self.task_name_var.get()
+        if hasattr(self, "case_indices_var"):
+            snapshot["case_indices"] = self.case_indices_var.get()
         if hasattr(self, "open_result_btn"):
             snapshot["open_result_state"] = self.open_result_btn.cget("state")
         if hasattr(self, "open_report_btn"):
@@ -685,6 +706,8 @@ class WizardApp:
             self.local_output_var.set(snapshot["local_output"])
         if "task_name" in snapshot and hasattr(self, "task_name_var"):
             self.task_name_var.set(snapshot["task_name"])
+        if "case_indices" in snapshot:
+            self.case_indices_var.set(snapshot["case_indices"])
         if "current_result_dir" in snapshot:
             self.current_result_dir = snapshot["current_result_dir"]
         if snapshot.get("open_result_state") == tk.NORMAL:
@@ -3176,6 +3199,16 @@ class WizardApp:
         LocalizedLabel(task_frame, text="结果目录名前缀", bg=COLOR_CARD,
                 fg=COLOR_TEXT_MUTED, font=("Segoe UI", 8)).pack(side=tk.LEFT, padx=4)
 
+        case_frame = tk.Frame(out_frame, bg=COLOR_CARD)
+        case_frame.pack(fill=tk.X, padx=12, pady=(4, 0))
+        LocalizedLabel(case_frame, text="执行用例编号:", bg=COLOR_CARD,
+                fg=COLOR_TEXT, font=("Segoe UI", 9)).pack(side=tk.LEFT)
+        self.case_indices_var = tk.StringVar()
+        tk.Entry(case_frame, textvariable=self.case_indices_var, width=24,
+                font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=4)
+        LocalizedLabel(case_frame, text="留空执行全部；如 1,3-5", bg=COLOR_CARD,
+                fg=COLOR_TEXT_MUTED, font=("Segoe UI", 8)).pack(side=tk.LEFT)
+
         LocalizedLabel(out_frame, text="本地结果保存目录:", bg=COLOR_CARD, fg=COLOR_TEXT,
                font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=12, pady=8)
 
@@ -3444,6 +3477,13 @@ class WizardApp:
             showwarning("提示", tr("请先生成测试用例"))
             return
 
+        try:
+            case_indices = parse_case_indices(
+                self.case_indices_var.get(), len(self.designer.test_cases))
+        except ValueError as exc:
+            showwarning("提示", str(exc))
+            return
+
         local_dir = self.local_output_var.get().strip()
         if not local_dir:
             showwarning("提示", tr("请选择本地结果保存目录"))
@@ -3478,7 +3518,7 @@ class WizardApp:
         self._exec_flush_timer_id = self.root.after(200, self._flush_exec_log_buffer)
 
         def _do_execute():
-            self._run_test_sequence(local_dir, task_name)
+            self._run_test_sequence(local_dir, task_name, case_indices)
             def _restore():
                 self.exec_test_btn.config(state=tk.NORMAL, text="执行测试 → 生成CSV")
                 self._test_running = False
@@ -3549,7 +3589,7 @@ class WizardApp:
             return True, out
         return False, out if out else (err.strip() if err else "未知错误")
 
-    def _run_test_sequence(self, local_dir, task_name=""):
+    def _run_test_sequence(self, local_dir, task_name="", case_indices=None):
         """执行测试的4阶段流水线（在后台线程中运行）"""
         self._test_started_at = datetime.now().isoformat(timespec="seconds")
         # ===== 阶段0: 预检查模型路径 =====
@@ -3570,7 +3610,8 @@ class WizardApp:
         # ===== 阶段1: 生成.sh脚本 =====
         self._log_exec("[1/4] 生成测试脚本...\n")
         test_commands = self.designer.generate_commands()
-        script_content, log_dir_name = self.designer.generate_shell_script()
+        script_content, log_dir_name = self.designer.generate_shell_script(
+            test_commands, case_indices)
         local_result_dir_name = (
             f"{task_name}_{log_dir_name}" if task_name else log_dir_name)
         self._log_exec(f"  结果目录名: {local_result_dir_name}\n")
@@ -3647,7 +3688,7 @@ class WizardApp:
             "started_at": datetime.now().isoformat(timespec="seconds"),
             "container_name": self.docker.container_name,
             "result_dir_name": local_result_dir_name,
-            "test_case_count": len(self.designer.test_cases),
+            "test_case_count": len(case_indices or self.designer.test_cases),
         }
         self._write_task_info(local_log_dir, task_info)
 
@@ -3698,7 +3739,8 @@ class WizardApp:
 
             # 生成单次测试执行HTML报告
             report_path = self._generate_test_report(
-                local_log_dir, task_name, test_commands, results,
+                local_log_dir, task_name,
+                [test_commands[i - 1] for i in (case_indices or range(1, len(test_commands) + 1))], results,
                 status="completed")
             if report_path:
                 self._log_exec(f"  HTML报告: {report_path}\n")

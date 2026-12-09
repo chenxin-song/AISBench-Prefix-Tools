@@ -284,6 +284,13 @@ def parse_log_directory(log_dir: str, output_csv: str,
             row = result_to_csv_row(result)
             results.append(row)
 
+            # 每个用例单独保存一份结果，文件名与日志编号一致。
+            case_csv = log_file.with_suffix('.csv')
+            with open(case_csv, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+                writer.writeheader()
+                writer.writerow(row)
+
             if progress_callback:
                 progress_callback(
                     f"  ✓ {log_file.name}: TTFT={row['TTFT_avg']}, "

@@ -263,7 +263,8 @@ class TestDesigner:
             commands.append(cmd)
         return commands
 
-    def generate_shell_script(self, commands: List[str] = None) -> Tuple[str, str]:
+    def generate_shell_script(self, commands: List[str] = None,
+                              case_indices: List[int] = None) -> Tuple[str, str]:
         """
         生成测试shell脚本
         返回 (script_content, log_dir_name)
@@ -271,6 +272,10 @@ class TestDesigner:
         from datetime import datetime
         if commands is None:
             commands = self.generate_commands()
+        if case_indices is None:
+            case_indices = list(range(1, len(self.test_cases) + 1))
+        if not case_indices or any(i < 1 or i > len(self.test_cases) for i in case_indices):
+            raise ValueError("测试用例编号超出范围")
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         log_dir_name = f"test_logs_{timestamp}"
 
@@ -313,7 +318,8 @@ class TestDesigner:
         lines.append('FAIL_COUNT=0')
         lines.append("")
 
-        for i, cmd in enumerate(commands, 1):
+        for i in case_indices:
+            cmd = commands[i - 1]
             case = self.test_cases[i-1]
             lines.append(f'echo "=========================================="')
             lines.append(f'echo "测试 #{i}: input_len={case.input_len}, output_len={case.output_len}"')
